@@ -1,0 +1,18 @@
+{
+  "_comment": "experiment-calibration passive metadata logging hook. Does not store raw prompt text.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ${CLAUDE_PROJECT_DIR}/.experiment-calibration/hooks/log-event.sh user-prompt-submit",
+            "timeout": 3,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

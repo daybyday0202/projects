@@ -1,0 +1,48 @@
+# macOS and editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Local secrets and machine-specific configuration
+.env
+.env.*
+!.env.example
+
+# DomainNet image assets and recovery archives
+/clipart/
+/painting/
+/real/
+/sketch/
+*.zip
+fsdownload/data/
+
+# Training artifacts
+outputs/
+vis_reault/
+runs/
+logs/
+checkpoints/
+wandb/
+*.log
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.h5
+*.npy
+*.npz
+
+# Generated visualizations
+*.pdf

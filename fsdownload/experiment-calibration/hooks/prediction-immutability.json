@@ -1,0 +1,18 @@
+{
+  "_comment": "experiment-calibration prediction immutability hook. Blocks edits to prediction sections in .experiment-calibration/predictions/*.md. Merge into .claude/settings.json on /experiment-init.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ${CLAUDE_PROJECT_DIR}/.experiment-calibration/hooks/prediction-immutability.sh",
+            "timeout": 3,
+            "async": false
+          }
+        ]
+      }
+    ]
+  }
+}
