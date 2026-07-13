@@ -11,6 +11,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.cache/
 .venv/
 venv/
 env/
@@ -20,18 +21,15 @@ env/
 .env.*
 !.env.example
 
-# DomainNet image assets and recovery archives
-/clipart/
-/painting/
-/real/
-/sketch/
+# DomainNet image assets and generated metadata
 *.zip
-fsdownload/data/
+/data/domainnet/images/
+/data/domainnet/metadata/*/
 
 # Training artifacts
-outputs/
-vis_reault/
-runs/
+# Training artifacts
+/results/runs/*/
+/results/archive/
 logs/
 checkpoints/
 wandb/
@@ -44,5 +42,5 @@ wandb/
 *.npy
 *.npz
 
-# Generated visualizations
+# Generated visualizations outside tracked documentation
 *.pdf

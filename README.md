@@ -1,60 +1,81 @@
-# DomainNet Continual Learning Experiments
+# DomainNet Cross-Domain Continual Learning
 
-该项目包含 DomainNet 风格数据上的跨域类增量学习实验代码，以及 MNIST、CIFAR-100、SVHN 等数据集上的持续学习基线实现。
+该项目研究一种更接近真实场景的类增量学习问题：模型持续学习新语义类别时，部分旧类别还会以新的视觉域或风格再次出现。
 
-## 仓库内容
+唯一训练入口是 `src/train.py`。主要方法 `my_method` 使用固定 Simplex ETF 语义骨架、域感知锚点、动态高斯微簇和特征蒸馏，在新类学习、旧类保持与风格适应之间取得平衡。
 
-- `fsdownload/main_code/`：当前持续学习训练流水线，包括数据加载器、网络封装以及 Finetuning、EWC、iCaRL、LwF 等方法。
-- `fsdownload/Dif_dataset/main_code/`：DomainNet 实验流水线和语义增强方法。
-- `fsdownload/scripts/`：DomainNet 子集准备与校验工具。
-- `fsdownload/Dif_dataset/scripts/`：DomainNet 下载、解压、划分和验证脚本。
-- `*_train.txt`、`*_test.txt`：`clipart`、`painting`、`real`、`sketch` 四个域的数据清单。
-- `fsdownload/DomainNet实验指南.md`：DomainNet 实验配置与运行说明。
-
-## 数据说明
-
-本地 DomainNet 图片和恢复用 ZIP 归档合计约 27 GB，且多个归档超过 GitHub 的 100 MB 单文件限制，因此不纳入 Git 历史。仓库保留数据清单和准备脚本，以便在本地恢复相同目录结构：
+## 目录结构
 
 ```text
-clipart/class_name/image.jpg
-painting/class_name/image.jpg
-real/class_name/image.jpg
-sketch/class_name/image.jpg
+.
+├── src/
+│   ├── train.py                  # 唯一训练入口
+│   ├── approach/                 # my_method、基线和消融方法
+│   ├── datasets/                 # DomainNet 加载与任务标签映射
+│   └── networks/                 # ResNet 和持续学习网络包装
+├── scripts/
+│   ├── prepare_domainnet_controlled.py
+│   ├── validate_domainnet.py
+│   ├── run_smoke.sh
+│   └── run_domainnet_experiments.sh
+├── data/domainnet/
+│   ├── images/                   # 本地图片，不提交 Git
+│   ├── manifests/                # 原始四域 train/test 清单
+│   └── metadata/                 # 生成的受控任务划分，不提交 Git
+├── results/
+│   ├── runs/                     # 当前实验输出，不提交 Git
+│   └── archive/                  # 本地历史结果归档，不提交 Git
+└── docs/                         # 研究与数据准备说明
 ```
 
-下载或准备数据后，请保持上述目录名以及清单中的相对路径不变。
-
-## 环境安装
+## 环境
 
 ```bash
-python3 -m pip install -r fsdownload/Dif_dataset/requirements.txt
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
-## 快速运行
+## 数据准备
 
-运行一个较小的持续学习实验：
+四个图片域应位于 `data/domainnet/images/{clipart,painting,real,sketch}`，八个原始清单位于 `data/domainnet/manifests/`。
+
+生成完整的 100 类、10 任务受控划分：
 
 ```bash
-python3 fsdownload/main_code/main.py \
-  --datasets mnist \
-  --num-tasks 5 \
-  --network resnet32 \
-  --seed 12342 \
-  --nepochs 10 \
-  --batch-size 128 \
-  --approach lwf
+.venv/bin/python scripts/prepare_domainnet_controlled.py --overwrite
+.venv/bin/python scripts/validate_domainnet.py
 ```
 
-运行 DomainNet 批量实验前，请先修改 `fsdownload/run_domainnet_experiments.sh` 中的 `DOMAINNET_META` 和 `DOMAINNET_IMAGES`：
+更多细节见 [数据准备说明](docs/data-preparation.md)。
+
+## 运行实验
+
+先运行覆盖前四个任务和首次风格漂移的快速检查：
 
 ```bash
-bash fsdownload/run_domainnet_experiments.sh
+bash scripts/run_smoke.sh
 ```
 
-检查准备好的 DomainNet 子集：
+单独运行主方法：
 
 ```bash
-python3 fsdownload/scripts/check_domainnet_subset.py --help
+.venv/bin/python src/train.py \
+  --datasets domainnet \
+  --num-tasks 10 \
+  --network resnet18 \
+  --approach my_method \
+  --nepochs 100 \
+  --batch-size 128
 ```
 
-训练生成的日志、检查点、PDF 图表和输出目录均由 `.gitignore` 排除。
+运行统一配置下的基线、原型重放和主方法：
+
+```bash
+bash scripts/run_domainnet_experiments.sh
+```
+
+输出统一写入 `results/runs/<experiment>/`，包含 `config.json`、`results.json`、`training.log` 和热力图 PDF。
+
+## 研究定义
+
+每个任务引入 10 个 `real` 域新类；Task 3、5、7、9 额外让旧类分别以 `clipart`、`sketch`、`painting`、`clipart` 风格出现。完整研究假设、损失函数和指标解释见 [研究说明](docs/research-overview.md)。

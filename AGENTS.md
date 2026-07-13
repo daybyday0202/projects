@@ -1,30 +1,23 @@
 # Repository Guidelines
 
-## Project Structure & Module Organization
+## Project Structure
 
-This repository stores DomainNet-style image assets and continual-learning experiment code. The top-level `clipart/`, `painting/`, `real/`, and `sketch/` directories contain class-organized `.jpg` assets, with matching split manifests such as `clipart_train.txt` and `real_test.txt`. Keep those manifests aligned with the image folders. Large source archives (`*.zip`) are kept at the root for dataset recovery.
+`src/train.py` is the only training entry point. Learning approaches live in `src/approach/`, dataset loading in `src/datasets/`, and model wrappers in `src/networks/`. Keep new approaches compatible with the existing `Appr` interface.
 
-Experiment code lives under `fsdownload/`. Use `fsdownload/main_code/` for the current Python training pipeline: `approach/` contains learning methods, `datasets/` contains loaders and dataset configuration, `networks/` contains model wrappers, and `main.py` is the main entry point. Dataset preparation and validation utilities live in `fsdownload/scripts/` and `fsdownload/Dif_dataset/scripts/`.
+DomainNet utilities live in `scripts/`. Raw manifests are tracked under `data/domainnet/manifests/`; local images and generated task metadata are ignored. Experiment artifacts belong under `results/runs/` and must not be committed.
 
-## Build, Test, and Development Commands
+## Commands
 
-- `python3 -m pip install -r fsdownload/Dif_dataset/requirements.txt`: install the PyTorch, torchvision, NumPy, matplotlib, and TensorBoard dependencies.
-- `python3 fsdownload/main_code/main.py --datasets mnist --num-tasks 5 --network resnet32 --seed 12342 --nepochs 10 --batch-size 128 --approach lwf`: run a small continual-learning experiment.
-- `bash fsdownload/run_domainnet_experiments.sh`: run the DomainNet experiment batch. Update the hard-coded `DOMAINNET_META` and `DOMAINNET_IMAGES` paths before using it.
-- `python3 fsdownload/scripts/check_domainnet_subset.py --help`: inspect validation options for prepared subsets.
+- `.venv/bin/python -m pip install -r requirements.txt`: install dependencies.
+- `bash scripts/run_smoke.sh`: run the required four-task smoke experiment, including the first style-drift task.
+- `.venv/bin/python scripts/prepare_domainnet_controlled.py --overwrite`: regenerate the controlled split.
+- `.venv/bin/python scripts/validate_domainnet.py`: validate metadata and image references.
+- `bash scripts/run_domainnet_experiments.sh`: run the comparison batch.
 
-## Coding Style & Naming Conventions
+## Style And Testing
 
-Python code uses 4-space indentation and snake_case for functions, variables, and modules. Add new learning approaches as lowercase modules in `fsdownload/main_code/approach/`, exposing the same `Appr` interface used by existing methods like `finetuning.py`, `ewc.py`, and `lwf.py`. Preserve dataset domain names exactly: `clipart`, `painting`, `real`, and `sketch`.
+Use 4-space indentation and snake_case. Preserve domain names exactly: `clipart`, `painting`, `real`, and `sketch`. Avoid new top-level training entry points; add flags or helpers to `src/train.py` instead.
 
-## Testing Guidelines
+For code changes, run `python -m compileall` and `bash scripts/run_smoke.sh`. Confirm `config.json`, `results.json`, `training.log`, and all four ETF/Proto PDF plots are generated.
 
-There is no formal test suite yet. Validate dataset changes with the checker scripts before running training. For code changes, run at least one short experiment with low `--nepochs` and verify that `heat_map_show.pdf` and `fog.pdf` are produced without errors.
-
-## Commit & Pull Request Guidelines
-
-Git history is not available in this checkout, so use clear, imperative commit messages such as `Add DomainNet subset validation` or `Fix LwF exemplar loading`. Pull requests should summarize the experiment or data change, list commands run, note any modified dataset paths, and include screenshots or PDFs when visualization output changes.
-
-## Data & Configuration Tips
-
-Avoid renaming class folders or manifest paths casually; many scripts parse labels from paths like `clipart/class_name/image.jpg`. Do not commit generated checkpoints, temporary outputs, or duplicated extracted datasets unless they are required for reproduction.
+Do not commit images, generated metadata, checkpoints, caches, virtual environments, or experiment outputs.
