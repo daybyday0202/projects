@@ -6,8 +6,6 @@ from torchvision import datasets, transforms
 
 from timm.data import create_transform
 
-from continual_datasets.continual_datasets import *
-
 from . import utils
 
 class Lambda(transforms.Lambda):

@@ -63,8 +63,8 @@ run_config() {
     echo "  IC: $([ -n "$ic_flag" ] && echo 'enabled' || echo 'disabled')"
 
     CUDA_VISIBLE_DEVICES=$gpu python -m src.external.icon.main \
-        --crossed-metadata-path "$DATA_ROOT/metadata" \
-        --crossed-image-base-path "$DATA_ROOT" \
+        --crossed-metadata-path "$DATA_ROOT/metadata/controlled" \
+        --crossed-image-base-path "$DATA_ROOT/images" \
         --crossed-eval-split test \
         --seed $SEED \
         --epochs $EPOCHS \
