@@ -16,7 +16,7 @@ from timm.optim import create_optimizer
 from timm.utils.model_ema import ModelEmaV2
 import copy
 import random
-import utils
+from . import utils
 import torch.nn.functional as F
 from sklearn.cluster import KMeans
 from sklearn.manifold import TSNE
@@ -74,7 +74,7 @@ class Engine():
         self.cast_branch_tasks = set()
         self.crossed_ic_events = []
         if self.crossed_ic_detection or self.crossed_paper_ic:
-            from crossed_ic import ClassWiseICTracker
+            from .crossed_ic import ClassWiseICTracker
             self.crossed_ic_tracker = ClassWiseICTracker(
                 gamma=args.gamma, threshold_floor=args.thre
             )

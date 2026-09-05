@@ -33,46 +33,50 @@ run_config() {
     local config=$1
     local gpu=$2
 
-    local use_cast="False"
-    local use_ic="False"
+    local cast_flag=""
+    local ic_flag=""
 
     case $config in
         "adapter_only")
-            use_cast="False"
-            use_ic="False"
+            cast_flag=""
+            ic_flag=""
             ;;
         "adapter_cast")
-            use_cast="True"
-            use_ic="False"
+            cast_flag="--use_cast_loss"
+            ic_flag=""
             ;;
         "adapter_ic")
-            use_cast="False"
-            use_ic="True"
+            cast_flag=""
+            ic_flag="--crossed-paper-ic"
             ;;
         "adapter_cast_ic")
-            use_cast="True"
-            use_ic="True"
+            cast_flag="--use_cast_loss"
+            ic_flag="--crossed-paper-ic"
             ;;
     esac
 
-    local run_name="${EXP_NAME}/${config}"
+    local output_dir="results/runs/${EXP_NAME}/${config}"
+    mkdir -p "$output_dir"
 
-    echo "Starting: $run_name on GPU $gpu"
-    echo "  CAST: $use_cast, IC: $use_ic"
+    echo "Starting: $config on GPU $gpu"
+    echo "  CAST: $([ -n "$cast_flag" ] && echo 'enabled' || echo 'disabled')"
+    echo "  IC: $([ -n "$ic_flag" ] && echo 'enabled' || echo 'disabled')"
 
-    CUDA_VISIBLE_DEVICES=$gpu python -m src.external.icon.crossed_domainnet \
-        --data_root $DATA_ROOT \
+    CUDA_VISIBLE_DEVICES=$gpu python -m src.external.icon.main \
+        --crossed-metadata-path "$DATA_ROOT/metadata" \
+        --crossed-image-base-path "$DATA_ROOT" \
+        --crossed-eval-split test \
         --seed $SEED \
         --epochs $EPOCHS \
-        --batch_size $BATCH_SIZE \
-        --use_cast_loss $use_cast \
-        --use_incremental_classifier $use_ic \
+        --batch-size $BATCH_SIZE \
         --num_tasks 8 \
-        --exp_name $run_name \
-        --no_checkpoint \
-        > "results/runs/$run_name/stdout.log" 2>&1
+        --output_dir "$output_dir" \
+        --versatile_inc \
+        $cast_flag \
+        $ic_flag \
+        > "$output_dir/stdout.log" 2>&1
 
-    echo "Completed: $run_name"
+    echo "Completed: $config"
 }
 
 # Execute in parallel on 2 GPUs
