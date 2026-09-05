@@ -2,10 +2,11 @@
 # ICON 8-task Pilot Experiment
 # Comparing Adapter / +CAST / +IC / +CAST+IC on mixed task scenario
 
-cd tmp/external_sota/vil
+# Run from project root
+cd "$(dirname "$0")/.."
 
 SEED=20260905
-DATA_ROOT="../../../data/domainnet"
+DATA_ROOT="data/domainnet"
 EPOCHS=3  # Adjust based on your typical setup
 BATCH_SIZE=32
 
@@ -59,7 +60,7 @@ run_config() {
     echo "Starting: $run_name on GPU $gpu"
     echo "  CAST: $use_cast, IC: $use_ic"
 
-    CUDA_VISIBLE_DEVICES=$gpu python crossed_domainnet.py \
+    CUDA_VISIBLE_DEVICES=$gpu python -m src.external.icon.crossed_domainnet \
         --data_root $DATA_ROOT \
         --seed $SEED \
         --epochs $EPOCHS \
@@ -69,7 +70,7 @@ run_config() {
         --num_tasks 8 \
         --exp_name $run_name \
         --no_checkpoint \
-        > "../../../results/runs/$run_name/stdout.log" 2>&1
+        > "results/runs/$run_name/stdout.log" 2>&1
 
     echo "Completed: $run_name"
 }
