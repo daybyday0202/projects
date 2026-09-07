@@ -1,5 +1,12 @@
 # ICON 8任务完整实验执行方案
 
+> **订正（2026-09-05）**：本方案第一节的任务构成与实际数据不符。实际划分由
+> `data/domainnet/metadata/controlled/task_config.json` 决定：新类**全部来自 real**，
+> 混合任务在 **Task 3 / 5 / 7**（不是 2 / 4 / 6），每次固定 **5 个旧类**复现
+> （3: 类 0-4 clipart；5: 类 5-9 sketch；7: 类 0-4 painting），**没有 infograph 域**。
+> 第六节「任务级分析」中提到的 Task 2/4/6 应一律读作 Task 3/5/7。
+> 现行执行方式与后续计划见 `icon-8task-pilot-roadmap-zh.md`，本文件仅作历史记录。
+
 **日期**: 2026-09-05  
 **实验代号**: icon-8task-pilot  
 **执行环境**: Linux服务器，2x RTX 4090  
