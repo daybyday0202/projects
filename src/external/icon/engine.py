@@ -1,6 +1,7 @@
 import math
 import sys
 import os
+import hashlib
 import datetime
 import json
 from turtle import undo
@@ -86,7 +87,55 @@ class Engine():
         self.crossed_distill_batches = 0
         self.crossed_distill_tasks = set()
         self.crossed_latest_node_batches = 0
-        
+        # Style-negative unmasking for crossed streams (docs/icon-style-negatives-plan-zh.md).
+        # 'none' leaves train_one_epoch's masking path untouched (no extra tensor ops).
+        self.crossed_style_negatives = getattr(args, 'crossed_style_negatives', 'none') or 'none'
+        if self.crossed_style_negatives != 'none' and not self.crossed_stream:
+            raise ValueError('--crossed-style-negatives requires a crossed stream')
+        self.crossed_style_exposed_classes = set()   # classes already trained in a non-real domain
+        self.crossed_style_negative_targets = []     # current task: returning (style-domain) classes
+        self.crossed_style_negative_classes = []     # current task: old classes unmasked for those rows
+        self.crossed_style_negative_batches = 0
+        self.crossed_style_negative_tasks = set()
+        self.crossed_style_negative_sets = {}
+        self._crossed_style_negative_tensors = None
+        # Detached variant (plan doc §七): the unmasked old-class columns are computed
+        # from detached head weights, so the extra negatives shape the features
+        # (adapter) and the current-task heads only; old heads receive exactly the
+        # zero gradient they get under the original mask.
+        self.crossed_style_negatives_detach = bool(
+            getattr(args, 'crossed_style_negatives_detach_old_heads', False))
+        if self.crossed_style_negatives_detach and self.crossed_style_negatives == 'none':
+            raise ValueError('--crossed-style-negatives-detach-old-heads requires '
+                             '--crossed-style-negatives magnet|all_old')
+        if self.crossed_style_negatives_detach and (self.crossed_paper_ic or bool(getattr(args, 'IC', False))):
+            raise ValueError('--crossed-style-negatives-detach-old-heads is not supported '
+                             'together with head-node expansion (IC / --crossed-paper-ic)')
+        self.crossed_style_negative_detached_batches = 0
+        # Diagnostics only (plan doc §7.5): per-task L2 norm of every head row, read
+        # after each task's training; never enters any computation.
+        self.crossed_head_row_norms = {}
+        # Per-sample predictions collected inside evaluate() for crossed streams.
+        # Filled by evaluate(), consumed by evaluate_till_now(). Evaluation-only:
+        # no extra data passes and no RNG consumption, so training is unaffected.
+        self._crossed_last_predictions = None
+        self.crossed_group_records = {}
+        self.crossed_predictions = {}
+        # Diagnostics only (plan doc §7.8): the per-record eval logits (the tensor
+        # the prediction argmax is taken over) for every (stage, eval_task), saved
+        # to crossed_logits.npz at the end. Copies after the forward pass; no RNG,
+        # no effect on training or on the predictions.
+        self._crossed_last_logits = None
+        self.crossed_logits = {}
+        # Diagnostics only (plan doc §9): the pre-head pooled embedding (primary
+        # adapter branch, before any EMA merge) for every (stage, eval_task), saved
+        # to crossed_features.npz at the end. Copies after the forward pass; no
+        # RNG, no effect on training, logits or predictions.
+        self._crossed_last_features = None
+        self.crossed_features = {}
+        self._crossed_last_features_ema = None
+        self.crossed_features_ema = {}
+
         if self.args.d_threshold:
             self.acc_per_label = np.zeros((self.args.class_num, self.args.domain_num))
             self.label_train_count = np.zeros((self.args.class_num))
@@ -234,6 +283,93 @@ class Engine():
         weights = weights / torch.sum(weights) # summation-> 1
         return weights
     
+    @staticmethod
+    def crossed_style_negative_logits(output, logits, target, target_classes, negative_classes):
+        """Restore the ``negative_classes`` columns of ``logits`` from the unmasked
+        ``output`` for the rows whose ``target`` is in ``target_classes``.
+
+        Rows with other targets are returned unchanged, so new-class samples keep
+        the original task mask. Returns ``(logits, n_rows_affected)``. Pure
+        elementwise ops: deterministic, no RNG, ``output`` is never modified.
+        """
+        if target_classes.numel() == 0 or negative_classes.numel() == 0:
+            return logits, 0
+        rows = (target[:, None] == target_classes[None, :]).any(dim=1)
+        n_rows = int(rows.sum().item())
+        if n_rows == 0:
+            return logits, 0
+        cols = torch.zeros(logits.shape[1], dtype=torch.bool, device=logits.device)
+        cols[negative_classes] = True
+        return torch.where(rows[:, None] & cols[None, :], output, logits), n_rows
+
+    @staticmethod
+    def crossed_detached_head_forward(model, input):
+        """One forward pass returning ``(output, detached_output)``.
+
+        ``output`` equals ``model(input)`` op-for-op (same pre-logits, same head).
+        ``detached_output`` is the same linear head applied with detached weight
+        and bias, so a loss on its columns back-propagates into the pre-logits
+        (features / adapter) but never into ``model.head``.
+        """
+        pre_logits = model.forward_head(model.forward_features(input), pre_logits=True)
+        output = model.head(pre_logits)
+        detached_output = F.linear(pre_logits, model.head.weight.detach(), model.head.bias.detach())
+        return output, detached_output
+
+    @staticmethod
+    def head_row_fingerprints(head):
+        """sha256 per output row over (weight row, bias) bytes; exact equality test
+        for 'this class head is unchanged' across runs."""
+        weight = head.weight.detach().cpu().contiguous()
+        bias = head.bias.detach().cpu().contiguous()
+        out = []
+        for row in range(weight.shape[0]):
+            digest = hashlib.sha256(weight[row].numpy().tobytes())
+            digest.update(bias[row:row + 1].numpy().tobytes())
+            out.append(digest.hexdigest()[:16])
+        return out
+
+    @staticmethod
+    def head_row_norms(head):
+        """Per output row: L2 norm of the weight row and the bias value (python
+        floats). Read-only diagnostic for the 'head-norm arms race' hypothesis
+        (plan doc §7.5); no RNG, no effect on training."""
+        weight = head.weight.detach().float().cpu()
+        bias = head.bias.detach().float().cpu()
+        return {
+            'weight_norm': [float(v) for v in weight.norm(dim=1).tolist()],
+            'bias': [float(v) for v in bias.tolist()],
+        }
+
+    def _crossed_prepare_style_negatives(self, train_loader, task_id, device):
+        """Decide, for the coming task, which rows get extra negatives and which
+        old-class logits are unmasked for them. Called from pre_train_task."""
+        records = train_loader.dataset.records
+        targets = sorted({int(r['class_id']) for r in records if r['role'] == 'return_current'})
+        current = {int(c) for c in self.class_mask[task_id]}
+        old = set()
+        for t in range(task_id):
+            old.update(int(c) for c in self.class_mask[t])
+        old -= current
+        if self.crossed_style_negatives == 'magnet':
+            negatives = sorted(self.crossed_style_exposed_classes - current)
+        else:  # 'all_old'
+            negatives = sorted(old)
+        self.crossed_style_negative_targets = targets
+        self.crossed_style_negative_classes = negatives
+        self.crossed_style_negative_sets[str(task_id)] = {'targets': targets, 'negatives': negatives}
+        if targets and negatives:
+            self._crossed_style_negative_tensors = (
+                torch.tensor(targets, dtype=torch.int64, device=device),
+                torch.tensor(negatives, dtype=torch.int64, device=device),
+            )
+            print(f"Style negatives ({self.crossed_style_negatives}) active for crossed task {task_id}: "
+                  f"targets={targets} negatives={negatives}")
+        else:
+            self._crossed_style_negative_tensors = None
+            print(f"Style negatives ({self.crossed_style_negatives}) inactive for crossed task {task_id}: "
+                  f"targets={targets} negatives={negatives}")
+
     def train_one_epoch(self,model: torch.nn.Module, 
                         criterion, data_loader: Iterable, optimizer: torch.optim.Optimizer,
                         device: torch.device, epoch: int, max_norm: float = 0,
@@ -252,7 +388,13 @@ class Engine():
                     break
             input = input.to(device, non_blocking=True)
             target = target.to(device, non_blocking=True)
-            output = model(input) # (bs, class + n)
+            style_negative_source = None
+            if self._crossed_style_negative_tensors is not None and self.crossed_style_negatives_detach:
+                output, style_negative_source = self.crossed_detached_head_forward(model, input)
+                if output.shape[-1] > self.num_classes:
+                    raise RuntimeError('detached style negatives do not support added head nodes')
+            else:
+                output = model(input) # (bs, class + n)
             distill_loss=0
             crossed_distill_loss = output.new_tensor(0.0)
             if self.crossed_paper_ic and self.crossed_distill_node_indices:
@@ -298,6 +440,16 @@ class Engine():
                 not_mask = np.setdiff1d(np.arange(args.nb_classes), mask)
                 not_mask = torch.tensor(not_mask, dtype=torch.int64).to(device)
                 logits = output.index_fill(dim=1, index=not_mask, value=float('-inf'))
+                if self._crossed_style_negative_tensors is not None:
+                    target_classes, negative_classes = self._crossed_style_negative_tensors
+                    logits, n_rows = self.crossed_style_negative_logits(
+                        output if style_negative_source is None else style_negative_source,
+                        logits, target, target_classes, negative_classes)
+                    if n_rows:
+                        self.crossed_style_negative_batches += 1
+                        self.crossed_style_negative_tasks.add(task_id)
+                        if style_negative_source is not None:
+                            self.crossed_style_negative_detached_batches += 1
 
             loss = criterion(logits, target) # (bs, class), (bs)
             
@@ -388,6 +540,10 @@ class Engine():
 
         correct_sum, total_sum = 0,0
         label_correct, label_total = np.zeros((self.class_group_size)), np.zeros((self.class_group_size))
+        collected_predictions = [] if self.crossed_stream else None
+        collected_logits = [] if self.crossed_stream else None
+        collected_features = [] if self.crossed_stream else None
+        collected_features_ema = [] if self.crossed_stream else None
         with torch.no_grad():
             for batch_idx,(input, target) in enumerate(metric_logger.log_every(data_loader, args.print_freq, header)):
                 if args.develop:
@@ -397,8 +553,13 @@ class Engine():
                 input = input.to(device, non_blocking=True)
                 target = target.to(device, non_blocking=True)
 
-                # compute output            
-                output = model(input)
+                # compute output
+                # §9: decomposed exactly as VisionTransformer.forward() does
+                # (forward_head(forward_features(x))); bit-identical to
+                # model(input), but keeps the pre-head embedding around for
+                # diagnostic capture below.
+                feats = model.forward_features(input)
+                output = model.forward_head(feats)
                 
                 output, correct, total = self.get_max_label_logits(output, class_mask[task_id],task_id=task_id, target=target,slice=True) 
                 output_ema = [output.softmax(dim=1)]
@@ -408,14 +569,33 @@ class Engine():
                 if ema_model is not None:
                     tmp_adapter = model.get_adapter()
                     model.put_adapter(ema_model.module)
-                    output = model(input)
+                    # §9: same decomposition as the primary branch above
+                    # (bit-identical to model(input)); keeps the EMA-branch
+                    # pre-head embedding so the saved per-class max over the two
+                    # branches' softmaxes can be reproduced exactly from
+                    # features + the (shared) final head.
+                    feats_ema = model.forward_features(input)
+                    output = model.forward_head(feats_ema)
+                    if collected_features_ema is not None:
+                        collected_features_ema.append(
+                            model.forward_head(feats_ema, pre_logits=True).detach().float().cpu())
                     output,_,_ = self.get_max_label_logits(output, class_mask[task_id],slice=True) 
                     output_ema.append(output.softmax(dim=1))
                     model.put_adapter(tmp_adapter)
                 
                 output = torch.stack(output_ema, dim=-1).max(dim=-1)[0]
+                if collected_predictions is not None:
+                    collected_predictions.append(output.argmax(dim=1).cpu())
+                    collected_logits.append(output.detach().float().cpu())
+                    # §9: primary (pre-EMA-merge) pre-head embedding. `feats` is
+                    # untouched by the EMA branch above (which writes its own
+                    # `output`, not `feats`), so this is always the adapter
+                    # branch's own forward, independent of whether EMA wins the
+                    # per-class max below.
+                    collected_features.append(
+                        model.forward_head(feats, pre_logits=True).detach().float().cpu())
                 loss = criterion(output, target)
-                
+
                 if self.args.d_threshold and self.current_task +1 != self.args.num_tasks and self.current_task == task_id:
                     label_correct, label_total = self.update_acc_per_label(label_correct, label_total, output, target)
                 acc1, acc5 = accuracy(output, target, topk=(1, 5))
@@ -437,7 +617,131 @@ class Engine():
         print('* Acc@1 {top1.global_avg:.3f} Acc@5 {top5.global_avg:.3f} loss {losses.global_avg:.3f}'
             .format(top1=metric_logger.meters['Acc@1'], top5=metric_logger.meters['Acc@5'], losses=metric_logger.meters['Loss']))
 
+        if collected_predictions is not None:
+            self._crossed_last_predictions = (
+                torch.cat(collected_predictions).tolist() if collected_predictions else []
+            )
+            self._crossed_last_logits = (
+                torch.cat(collected_logits).numpy() if collected_logits else np.zeros((0, self.num_classes), dtype=np.float32)
+            )
+            self._crossed_last_features = (
+                torch.cat(collected_features).numpy() if collected_features else np.zeros((0, 0), dtype=np.float32)
+            )
+            self._crossed_last_features_ema = (
+                torch.cat(collected_features_ema).numpy() if collected_features_ema else np.zeros((0, 0), dtype=np.float32)
+            )
+
         return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+
+    def _record_crossed_group_metrics(self, stage, eval_task, dataset):
+        """Aggregate the predictions of the last evaluate() call by (class, domain, role).
+
+        The eval loader is sequential, so prediction order equals ``dataset.records``
+        order. Raw per-record cells are stored; group summaries are derived later so
+        this method stays free of any research-specific taxonomy.
+        """
+        predictions = self._crossed_last_predictions
+        self._crossed_last_predictions = None
+        logits = getattr(self, '_crossed_last_logits', None)  # §7.8: getattr so __new__-built test stubs still work
+        self._crossed_last_logits = None
+        features = getattr(self, '_crossed_last_features', None)  # §9: same rationale
+        self._crossed_last_features = None
+        features_ema = getattr(self, '_crossed_last_features_ema', None)  # §9: EMA branch (absent at stage 0)
+        self._crossed_last_features_ema = None
+        records = list(getattr(dataset, 'records', []))
+        entry = {
+            'eval_task': int(eval_task),
+            'num_records': len(records),
+            'complete': predictions is not None and len(predictions) == len(records),
+        }
+        if entry['complete']:
+            cells = {}
+            for record, prediction in zip(records, predictions):
+                class_id = int(record['class_id'])
+                key = f"{class_id}|{record['domain']}|{record['role']}"
+                cell = cells.setdefault(key, [0, 0])
+                cell[1] += 1
+                cell[0] += int(int(prediction) == class_id)
+            entry['cells'] = cells
+            self.crossed_predictions.setdefault(str(stage), {})[str(eval_task)] = [
+                int(value) for value in predictions
+            ]
+            if logits is not None and len(logits) == len(records):
+                self.crossed_logits[f's{int(stage)}_t{int(eval_task)}'] = logits.astype(np.float32)
+            if features is not None and len(features) == len(records):
+                self.crossed_features[f's{int(stage)}_t{int(eval_task)}'] = features.astype(np.float32)
+            if features_ema is not None and len(features_ema) == len(records):
+                self.crossed_features_ema[f's{int(stage)}_t{int(eval_task)}'] = features_ema.astype(np.float32)
+        self.crossed_group_records.setdefault(str(stage), []).append(entry)
+
+    def _crossed_group_summary(self):
+        """Derive stage-wise accuracies from the raw cells.
+
+        Groups for a record of eval task ``i`` evaluated after training stage ``T``:
+          new_current         i == T, role task_new
+          return_current      i == T, role return_current  (drift-domain samples of this stage)
+          return_past         i <  T, role return_current  (drift-domain samples of earlier stages)
+          return_classes_real i <  T, real samples of the classes drifting at stage T
+          peripheral_old      everything else
+        ``by_domain`` splits the same records by image domain.
+        """
+        summary = {}
+        for stage_key in sorted(self.crossed_group_records, key=int):
+            stage = int(stage_key)
+            entries = self.crossed_group_records[stage_key]
+            if not all(entry.get('complete') for entry in entries):
+                summary[stage_key] = {'complete': False}
+                continue
+            return_classes = set()
+            for entry in entries:
+                if entry['eval_task'] == stage:
+                    for key in entry['cells']:
+                        class_id, _, role = key.split('|')
+                        if role == 'return_current':
+                            return_classes.add(int(class_id))
+            by_group = {}
+            by_domain = {}
+            overall = [0, 0]
+            for entry in entries:
+                eval_task = entry['eval_task']
+                for key, (correct, total) in entry['cells'].items():
+                    class_id, domain, role = key.split('|')
+                    class_id = int(class_id)
+                    if eval_task == stage and role == 'task_new':
+                        group = 'new_current'
+                    elif eval_task == stage and role == 'return_current':
+                        group = 'return_current'
+                    elif role == 'return_current':
+                        group = 'return_past'
+                    elif class_id in return_classes:
+                        group = 'return_classes_real'
+                    else:
+                        group = 'peripheral_old'
+                    for bucket, name in ((by_group, group), (by_domain, domain)):
+                        cell = bucket.setdefault(name, [0, 0])
+                        cell[0] += correct
+                        cell[1] += total
+                    overall[0] += correct
+                    overall[1] += total
+
+            def _finish(bucket):
+                return {
+                    name: {
+                        'correct': int(correct),
+                        'total': int(total),
+                        'accuracy': (100.0 * correct / total) if total else None,
+                    }
+                    for name, (correct, total) in sorted(bucket.items())
+                }
+
+            summary[stage_key] = {
+                'complete': True,
+                'return_classes': sorted(return_classes),
+                'overall_sample_weighted': _finish({'all': overall})['all'],
+                'by_group': _finish(by_group),
+                'by_domain': _finish(by_domain),
+            }
+        return summary
 
 
     @torch.no_grad()
@@ -454,7 +758,9 @@ class Engine():
             stat_matrix[2, i] = test_stats['Loss']
 
             acc_matrix[i, task_id] = test_stats['Acc@1']
-        
+            if self.crossed_stream:
+                self._record_crossed_group_metrics(task_id, i, data_loader[i]['val'].dataset)
+
         avg_stat = np.divide(np.sum(stat_matrix, axis=1), task_id+1)
 
         diagonal = np.diag(acc_matrix)
@@ -516,6 +822,11 @@ class Engine():
             self.class_group_list.append(self.current_class_group)
         
         print(f"\n\nTASK : {task_id}")
+        self._crossed_style_negative_tensors = None
+        self.crossed_style_negative_targets = []
+        self.crossed_style_negative_classes = []
+        if self.crossed_style_negatives != 'none':
+            self._crossed_prepare_style_negatives(data_loader, task_id, device)
         self.added_classes_in_cur_task = set()  
         self.crossed_distill_head = None
         self.crossed_distill_node_indices = []
@@ -650,6 +961,8 @@ class Engine():
 
 
     def post_train_task(self,model: torch.nn.Module,task_id=-1):
+        if self.crossed_style_negatives != 'none':
+            self.crossed_style_exposed_classes.update(self.crossed_style_negative_targets)
         #! update classifier pool
         if not self.crossed_stream:
             self.class_group_train_count[self.current_class_group]+=1
@@ -707,6 +1020,8 @@ class Engine():
                     lr_scheduler.step(epoch)
                     
             self.post_train_task(model,task_id=task_id)
+            if self.crossed_stream:
+                self.crossed_head_row_norms[str(task_id)] = self.head_row_norms(model.head)
             if self.args.d_threshold:
                 self.label_train_count[self.current_classes] += 1 
             test_stats = self.evaluate_till_now(model=model, data_loader=data_loader, device=device, 
@@ -786,6 +1101,34 @@ class Engine():
                 'crossed_distill_batches': int(self.crossed_distill_batches),
                 'crossed_distill_tasks': sorted(int(value) for value in self.crossed_distill_tasks),
                 'crossed_latest_node_batches': int(self.crossed_latest_node_batches),
+                'style_negatives_mode': self.crossed_style_negatives,
+                'style_negative_batches': int(self.crossed_style_negative_batches),
+                'style_negative_tasks': sorted(int(value) for value in self.crossed_style_negative_tasks),
+                'style_negative_sets': self.crossed_style_negative_sets,
+                'style_negatives_detach_old_heads': bool(self.crossed_style_negatives_detach),
+                'style_negative_detached_batches': int(self.crossed_style_negative_detached_batches),
+                'head_row_fingerprints': self.head_row_fingerprints(model.head),
+                'head_row_norms_by_task': self.crossed_head_row_norms,
+                'group_records': self.crossed_group_records,
+                'group_summary': self._crossed_group_summary(),
             }
             with open(os.path.join(args.output_dir, 'crossed_results.json'), 'w') as handle:
                 json.dump(crossed_results, handle, indent=2)
+            # Final head weights (~300 KB for 100x768): lets inference-time corrections
+            # (norm normalisation / cosine read-out) be evaluated after the fact.
+            torch.save({'weight': model.head.weight.detach().cpu(), 'bias': model.head.bias.detach().cpu()},
+                       os.path.join(args.output_dir, 'final_head.pt'))
+            # Eval logits per (stage, eval_task) (plan doc §7.8; ~9 MB for the 10-task
+            # val stream): lets head-side re-scoring be evaluated after the fact.
+            np.savez(os.path.join(args.output_dir, 'crossed_logits.npz'), **self.crossed_logits)
+            # Pre-head embeddings per (stage, eval_task) (plan doc §9; primary
+            # adapter branch, pre-EMA-merge): lets feature-side separability be
+            # probed after the fact, same append-only rationale as §7.8.
+            np.savez(os.path.join(args.output_dir, 'crossed_features.npz'), **self.crossed_features)
+            np.savez(os.path.join(args.output_dir, 'crossed_features_ema.npz'), **self.crossed_features_ema)
+            with open(os.path.join(args.output_dir, 'crossed_predictions.json'), 'w') as handle:
+                json.dump({
+                    'note': 'predictions[stage][eval_task][k] is the predicted class for '
+                            'the k-th record of that eval task, in dataset.records order',
+                    'predictions': self.crossed_predictions,
+                }, handle)

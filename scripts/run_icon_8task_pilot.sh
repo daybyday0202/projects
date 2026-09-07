@@ -7,7 +7,10 @@ cd "$(dirname "$0")/.."
 
 SEED=20260905
 DATA_ROOT="data/domainnet"
-EPOCHS=3  # Adjust based on your typical setup
+# Must exceed --num_freeze_epochs (default 3), otherwise the unfreeze at
+# `epoch == num_freeze_epochs` never fires and adapters stay frozen for every
+# task after the first -- which silently makes CAST a no-op.
+EPOCHS=5
 BATCH_SIZE=32
 
 # Four configurations

@@ -44,3 +44,9 @@ wandb/
 
 # Generated visualizations outside tracked documentation
 *.pdf
+
+# Scratch space and offline deployment bundles (never commit)
+/tmp/
+/domainnet-icon-server-bundle-*/
+*.tar
+*.tar.sha256

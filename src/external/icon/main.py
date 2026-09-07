@@ -54,8 +54,17 @@ def main(args):
     np.random.seed(seed)
     random.seed(seed)
 
-    cudnn.benchmark = True
+    # Bit-reproducibility. Identical seeds gave different results in 1 of 4 runs
+    # (docs/icon-8task-pilot-roadmap-zh.md §5). Sources: cudnn.benchmark picks
+    # kernels by timing; cuBLAS needs a fixed workspace; and, decisively, the
+    # memory-efficient SDPA attention backward is non-deterministic, which is why
+    # runs only diverged once adapters were unfrozen. use_deterministic_algorithms
+    # in strict mode forces the deterministic attention kernel (warn_only would
+    # merely warn). CUBLAS_WORKSPACE_CONFIG must be set before the first cuBLAS call.
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    cudnn.benchmark = False
     cudnn.deterministic = True
+    torch.use_deterministic_algorithms(True)
     
     
     data_loader, class_mask, domain_list = build_continual_dataloader(args)
@@ -203,6 +212,18 @@ if __name__ == '__main__':
                         help='Audit paper Eq.7 class-wise IC eligibility without expanding nodes')
     parser.add_argument('--crossed-paper-ic', action='store_true', default=False,
                         help='Paper-faithful class-wise IC mechanism transplant for crossed streams')
+    parser.add_argument('--crossed-style-negatives', default='none',
+                        choices=['none', 'magnet', 'all_old'],
+                        help='Crossed streams only. In drift tasks, unmask old-class logits as '
+                             'negatives for the returning-class (style-domain) samples: '
+                             '"magnet" = classes previously trained in a non-real domain, '
+                             '"all_old" = every previously seen class. "none" leaves the '
+                             'original train_mask path untouched.')
+    parser.add_argument('--crossed-style-negatives-detach-old-heads', action='store_true', default=False,
+                        help='With --crossed-style-negatives magnet|all_old: compute the unmasked '
+                             'old-class logits from detached head weights, so the extra negatives '
+                             'update only the features (adapter) and current-task heads; old heads '
+                             'stay exactly as under the original mask. Not supported with IC.')
     parser.add_argument('--shuffle', default=False, help='shuffle the data order')
     parser.add_argument('--output_dir', default='./output', help='path where to save, empty for no saving')
     parser.add_argument('--device', default='cuda', help='device to use for training / testing')
